@@ -25,6 +25,7 @@ const client = new OpenAI({
 });
 
 const model = process.env.OPENAI_MODEL ?? "gpt-4o-mini";
+const MAX_STEPS = 10;
 
 // ---------- 2. 声明工具（给模型看的“说明书”）----------
 // 这里只描述“有什么工具、参数长什么样”，不包含实现。
@@ -85,14 +86,22 @@ async function runAgent(userMessage: string): Promise<string> {
     { role: "user", content: userMessage },
   ];
 
+  console.log(`模型: ${model}`);
+  console.log(`用户: ${userMessage}`);
+
   // 限制最大步数，防止模型陷入“反复调工具”的死循环
-  for (let step = 0; step < 10; step++) {
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const stepNo = step + 1;
+    console.log(`\n第 ${stepNo}/${MAX_STEPS} 步 —— 调用 LLM`);
+
     // 把当前全部 messages + tools 定义发给模型
     const response = await client.chat.completions.create({
       model,
       messages,
       tools, // 不传 tools 就退化成普通聊天，没有工具能力
     });
+
+    console.log(`response: ${JSON.stringify(response)}`);
 
     // choices[0].message 可能是：
     //   A) 纯文本最终回答（content 有值，tool_calls 为空）
@@ -116,9 +125,7 @@ async function runAgent(userMessage: string): Promise<string> {
       if (call.type !== "function") continue;
 
       const result = runTool(call.function.name, call.function.arguments);
-      console.log(
-        `[tool] ${call.function.name}(${call.function.arguments}) → ${result}`,
-      );
+      console.log(`工具 ${call.function.name}(${call.function.arguments}) → ${result}`);
 
       messages.push({
         role: "tool",
@@ -136,6 +143,5 @@ async function runAgent(userMessage: string): Promise<string> {
 // 命令行参数作为用户问题；没传则用默认示例（会触发 get_time + add）
 const prompt = process.argv.slice(2).join(" ") || "现在几点？再算一下 17 + 25。";
 
-console.log(`User: ${prompt}\n`);
 const answer = await runAgent(prompt);
-console.log(`\nAgent: ${answer}`);
+console.log(`\n最终回答:\n${answer}`);
