@@ -9,6 +9,7 @@
  *   user 提问
  *     → LLM（可能返回 tool_calls）
  *     → 本地执行工具，把结果以 role:"tool" 追加到对话
+ *       （成功或失败都是字符串结果；失败不要 throw，否则循环会断，模型无法纠错）
  *     → 再调 LLM……
  *     → 直到 LLM 不再请求工具，直接返回文本答案
  */
@@ -56,20 +57,78 @@ const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "http_get",
+      description:
+        "Fetch a public http/https URL and return the response body as text. Use for web pages or simple HTTP APIs.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "Absolute URL, e.g. https://example.com" },
+        },
+        required: ["url"],
+        additionalProperties: false,
+      },
+    },
+  },
 ];
+
+const HTTP_GET_TIMEOUT_MS = 8000;
+const HTTP_GET_MAX_BODY = 4000;
+
+function errorText(err: unknown): string {
+  if (err instanceof Error) return `${err.name}: ${err.message}`;
+  return String(err);
+}
+
+/** 真实网络工具：非法 URL、DNS 失败、超时、HTTP 4xx/5xx 都应变成字符串，而不是抛出。 */
+async function httpGet(url: unknown): Promise<string> {
+  if (typeof url !== "string" || !url.trim()) {
+    return "Error: url 必须是非空字符串";
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return `Error: 不是合法 URL: ${url}`;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return `Error: 只允许 http/https，收到 ${parsed.protocol}`;
+  }
+
+  const res = await fetch(parsed, { signal: AbortSignal.timeout(HTTP_GET_TIMEOUT_MS) });
+  const body = (await res.text()).slice(0, HTTP_GET_MAX_BODY);
+  // 非 2xx 也当失败结果写回：模型看到状态码后可以换 URL / 改参数
+  if (!res.ok) {
+    return `Error: HTTP ${res.status} ${res.statusText}\n${body}`;
+  }
+  return body;
+}
 
 // ---------- 3. 真正执行工具（本地实现）----------
 // 模型返回的是 JSON 字符串 arguments，需要我们解析后再调用本地逻辑。
-function runTool(name: string, argsJson: string): string {
-  const args = argsJson ? JSON.parse(argsJson) : {};
-  switch (name) {
-    case "get_time":
-      return new Date().toString();
-    case "add":
-      return String((args.a as number) + (args.b as number));
-    default:
-      // 模型偶尔会 hallucinate 不存在的工具名，返回错误信息让它自行纠正
-      return `Unknown tool: ${name}`;
+// 约定：任何失败都 return "Error: …"，绝不 throw——throw 会拆掉 Agent 循环。
+async function runTool(name: string, argsJson: string): Promise<string> {
+  try {
+    const args = argsJson ? JSON.parse(argsJson) : {};
+    switch (name) {
+      case "get_time":
+        return new Date().toString();
+      case "add":
+        return String((args.a as number) + (args.b as number));
+      case "http_get":
+        return await httpGet(args.url);
+      default:
+        // 模型偶尔会 hallucinate 不存在的工具名，返回错误信息让它自行纠正
+        return `Error: Unknown tool: ${name}`;
+    }
+  } catch (err) {
+    // 例如 arguments 不是合法 JSON、fetch 抛 TimeoutError
+    return `Error: ${errorText(err)}`;
   }
 }
 
@@ -81,7 +140,7 @@ async function runAgent(userMessage: string): Promise<string> {
     {
       role: "system", // 系统提示：设定角色与行为边界
       content:
-        "You are a helpful assistant. Use tools when they help answer the question.",
+        "You are a helpful assistant. Use tools when they help answer the question. If a tool result starts with Error:, treat it as feedback: retry with different arguments or another URL, then answer the user.",
     },
     { role: "user", content: userMessage },
   ];
@@ -101,7 +160,8 @@ async function runAgent(userMessage: string): Promise<string> {
       tools, // 不传 tools 就退化成普通聊天，没有工具能力
     });
 
-    console.log(`response: ${JSON.stringify(response)}`);
+    // 格式化展示 response 内容
+    console.log(`response: ${JSON.stringify(response, null, 2)}`);
 
     // choices[0].message 可能是：
     //   A) 纯文本最终回答（content 有值，tool_calls 为空）
@@ -121,16 +181,17 @@ async function runAgent(userMessage: string): Promise<string> {
 
     // —— 否则：逐个执行工具，把结果追加为 role:"tool" 消息 ——
     // 注意：tool 消息必须带上对应的 tool_call_id，模型和 API 靠它做配对。
+    // 成功和 Error: 都走同一条路：模型下一轮才能看到失败原因并改参数重试。
     for (const call of toolCalls) {
       if (call.type !== "function") continue;
 
-      const result = runTool(call.function.name, call.function.arguments);
+      const result = await runTool(call.function.name, call.function.arguments);
       console.log(`工具 ${call.function.name}(${call.function.arguments}) → ${result}`);
 
       messages.push({
         role: "tool",
         tool_call_id: call.id, // 与上面 assistant 消息里的 tool_call.id 对应
-        content: result, // 工具输出：字符串即可，复杂结构可 JSON.stringify
+        content: result, // 工具输出：字符串即可；失败也是字符串，不是异常
       });
     }
     // for 循环继续 → 带着工具结果再次调用模型
@@ -140,8 +201,10 @@ async function runAgent(userMessage: string): Promise<string> {
 }
 
 // ---------- 5. 入口 ----------
-// 命令行参数作为用户问题；没传则用默认示例（会触发 get_time + add）
-const prompt = process.argv.slice(2).join(" ") || "现在几点？再算一下 17 + 25。";
+// 命令行参数作为用户问题；默认示例会先让 http_get 失败，再改 URL 成功（看循环如何纠错）
+const prompt =
+  process.argv.slice(2).join(" ") ||
+  "先抓取 https://this-host-does-not-exist.invalid ，失败就改抓 https://example.com ，用一两句话说明页面是什么。";
 
 const answer = await runAgent(prompt);
 console.log(`\n最终回答:\n${answer}`);

@@ -81,7 +81,6 @@
 | [`AGENT.md`](AGENT.md) | 本约定（给执行者看） |
 | [`docs/agent-learning.md`](docs/agent-learning.md) | 学习笔记 + 演进记录（给人看） |
 | [`src/index.ts`](src/index.ts) | 当前 Agent 循环 |
-| [`src/trace.ts`](src/trace.ts) | 控制台观测（过程 / token / 耗时） |
 
 ---
 

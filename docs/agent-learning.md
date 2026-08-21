@@ -19,8 +19,7 @@
 
 **一句话：** 模型不会真的跑代码；它只“点菜”，我们负责“下厨”，再把菜端回去让它继续想。
 
-当前代码入口：[`src/index.ts`](../src/index.ts)  
-观测打印：[`src/trace.ts`](../src/trace.ts)
+当前代码入口：[`src/index.ts`](../src/index.ts)
 
 ---
 
@@ -40,8 +39,8 @@
 │    ② 把 assistant 回复 push 进历史   │
 │    ③ 若没有 tool_calls → 返回文本    │  ← 结束
 │    ④ 否则：本地执行每个工具          │
-│       把 role:"tool" 结果 push 进历史│
-│    ⑤ 回到 ①                          │
+│       成功或 Error 都 push role:tool │
+│    ⑤ 回到 ①（模型可改参数再试）      │
 └──────────────────────────────────────┘
 ```
 
@@ -49,10 +48,9 @@
 
 1. **Client** — 连上 LLM API（`OPENAI_API_KEY` / 可选 `OPENAI_BASE_URL`）
 2. **Tools 声明** — 给模型看的“说明书”（name / description / parameters），不含实现
-3. **runTool** — 本地真正执行；解析模型返回的 JSON 参数字符串
+3. **runTool** — 本地真正执行；解析模型返回的 JSON 参数字符串；失败返回 `Error: …` 字符串，不 throw
 4. **runAgent 循环** — 上面那张图的实现；靠 `tool_calls` 有无决定继续或结束
 5. **入口** — 读命令行参数当用户问题，打印最终答案
-6. **Trace（v1）** — 旁路打印每步发给 LLM 的 messages、耗时、token、思路字段、工具执行；不参与决策
 
 ### 1.3 对话消息里会出现哪些 role
 
@@ -63,7 +61,8 @@
 | `assistant` | 模型回复（可能带 `tool_calls`） | API 返回后我们 push |
 | `tool` | 某次工具调用的结果，必须带 `tool_call_id` | 我们执行完工具后 push |
 
-关键细节：`tool` 消息的 `tool_call_id` 必须和上一条 `assistant.tool_calls[].id` 对上，API 才认这对“请求 ↔ 结果”。
+关键细节：`tool` 消息的 `tool_call_id` 必须和上一条 `assistant.tool_calls[].id` 对上，API 才认这对“请求 ↔ 结果”。  
+另一条：`role:"tool"` 的 `content` 既可以是成功输出，也可以是 `Error: …`。工具失败 ≠ Agent 崩溃；模型下一轮才能纠错。
 
 ### 1.4 两种模型输出
 
@@ -76,8 +75,9 @@
 |------|------|
 | `get_time` | 返回本机当前时间 |
 | `add` | 两数相加 |
+| `http_get` | 请求公开的 http/https URL；非法地址 / 超时 / 非 2xx 都返回 `Error: …` |
 
-刻意做得很小：足够演示「多工具、多步循环」，又不会淹没主线。
+玩具工具用来看多工具选择；`http_get` 用来看「失败写回历史 → 模型改参数再试」。
 
 ### 1.6 怎么跑
 
@@ -90,18 +90,18 @@ npm start
 npm start -- 现在几点？17 加 25 是多少？
 ```
 
-控制台会打印完整内部过程：每步发给模型的 messages、耗时 / token、模型思路（若接口有返回）、工具执行、最终回答。
+不传参数时，默认会先请求一个不存在的域名（`http_get` 失败），再改抓 `https://example.com`。控制台会打印每步 LLM 响应、工具输出（含 `Error:`）、最终回答。
 
 ### 1.7 v0 故意没做的（后续可扩展清单）
 
 - [ ] 多轮用户对话（现在跑完一轮就退出）
 - [ ] 流式输出（streaming）
 - [ ] 工具注册表 / 插件化（现在是 switch）
-- [ ] 错误重试、超时、取消
+- [ ] 错误重试、超时、取消（Agent 整段任务级；工具级超时已在 `http_get`）
 - [ ] 持久化对话历史
-- [ ] 更有意义的工具（读文件、搜网页、调 HTTP…）
+- [x] 更有意义的工具（`http_get`；读文件 / 搜索仍未做）
 - [ ] 权限与安全（哪些工具能碰磁盘/网络）
-- [x] 观测：token 用量、每步耗时、trace（v1 控制台打印；尚未做结构化 trace 文件 / OpenTelemetry）
+- [x] 工具失败写回 `role:"tool"`，让模型纠错（v2）
 
 ---
 
@@ -131,6 +131,18 @@ npm start -- 现在几点？17 加 25 是多少？
 - **踩坑**：不要把「没打印出思路」当成 Agent 坏了——常见情况是模型把计划藏在内部，协议里只有函数调用  
 - **下一步想试**：流式输出（边生成边看思路）；或把 trace 写成 JSON 便于事后回放
 
+### v2 — 失败写回 tool 结果（2026-08-20）
+
+- **动机**：循环已通，但工具一 throw 整段 Agent 就死；看不清「模型如何根据失败改参数」  
+- **改动**：增加真实工具 `http_get`（校验协议、8s 超时、截断正文）；`runTool` 改为 async，所有失败（非法 URL、网络/超时、HTTP 非 2xx、JSON 解析失败、未知工具名）都 `return "Error: …"`，仍以 `role:"tool"` 进历史；默认提示词先打一个不存在的域名再改 `example.com`  
+- **涉及文件**：`src/index.ts`、`docs/agent-learning.md`  
+- **学到**：  
+  - 工具失败是给模型看的**观察**，不是给运行时看的异常  
+  - 纠错发生在下一轮 LLM：它读到 `Error:` 后换 URL / 改参数 / 向用户解释  
+  - 循环结构没变，只是 `tool` 的 `content` 现在包含失败信息  
+- **踩坑**：若在 `runTool` 里 throw，就没有对应的 `tool` 消息，下一轮 API 还可能报 `tool_call_id` 不配对  
+- **下一步想试**：工具注册表；或 REPL 多轮对话
+
 ### 模板（复制后填写）
 
 ```markdown
@@ -151,7 +163,7 @@ npm start -- 现在几点？17 加 25 是多少？
 1. **先改提示词 / 加一个工具** — 感受模型如何根据 description 选工具  
 2. **把 `runTool` 改成注册表** — `Map<name, handler>`，为插件化铺路  
 3. **加 REPL 多轮对话** — Agent 从“脚本”变成“会话”  
-4. **加一个会失败的工具** — 学会把错误当 tool 结果喂回模型  
+4. **加一个会失败的工具** — ~~学会把错误当 tool 结果喂回模型~~（v2 已做）  
 5. **再谈 streaming / 持久化 / 安全** — 工程化能力，建立在循环已稳之上  
 
 ---
@@ -162,7 +174,7 @@ npm start -- 现在几点？17 加 25 是多少？
 普通 Chat：  user → LLM → assistant 文本
 
 Agent：      user → LLM ─┬→ assistant 文本（结束）
-                         └→ tool_calls → 本地执行 → tool 结果
+                         └→ tool_calls → 本地执行 → tool 结果（成功或 Error）
                                       └→ 再进 LLM …
 ```
 
